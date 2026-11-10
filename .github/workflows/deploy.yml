@@ -1,0 +1,95 @@
+# Quzine'm QR menüsünü gizli kaynak deposundan derleyip GitHub Pages'e yayınlar.
+# Menüde (Sanity) ya da kodda değişiklik olduysa yayınlar; yoksa hiçbir şey yapmaz.
+name: Menüyü yayınla
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Değişiklik olmasa da yayınla
+        type: boolean
+        default: false
+  repository_dispatch:
+    types: [menu-updated]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: git@github.com:devmustafaulutas/quzinem-qr-menu.git
+  SANITY_PROJECT_ID: w7hj313l
+  SANITY_DATASET: production
+  SITE_URL: https://devmustafaulutas.github.io
+  BASE_PATH: /quzinem-menu
+  PAGE_URL: https://devmustafaulutas.github.io/quzinem-menu/
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.fp.outputs.changed }}
+      fingerprint: ${{ steps.fp.outputs.fingerprint }}
+    steps:
+      - name: Değişiklik var mı?
+        id: fp
+        env:
+          SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+        run: |
+          mkdir -p ~/.ssh && echo "$SOURCE_DEPLOY_KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          code=$(git ls-remote "$SOURCE_REPO" refs/heads/main | cut -f1)
+          q='{"t":*[_type in ["category","product","siteSettings"]]|order(_updatedAt desc)[0]._updatedAt,"n":count(*[_type in ["category","product","siteSettings"]])}'
+          content=$(curl -fsS -G "https://$SANITY_PROJECT_ID.api.sanity.io/v2025-01-01/data/query/$SANITY_DATASET" --data-urlencode "query=$q" | jq -c .result)
+          fingerprint=$(printf '%s %s' "$code" "$content" | sha256sum | cut -c1-16)
+          live=$(curl -fsS "${PAGE_URL}version.txt" 2>/dev/null || true)
+          echo "kod=$code içerik=$content parmak izi=$fingerprint yayındaki=$live"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+          if [ "$fingerprint" != "$live" ] || [ "${{ inputs.force }}" = "true" ] || [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Kaynağı al
+        uses: actions/checkout@v4
+        with:
+          repository: devmustafaulutas/quzinem-qr-menu
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Derle
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+          echo -n "${{ needs.check.outputs.fingerprint }}" > dist/client/version.txt
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/dist/client
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

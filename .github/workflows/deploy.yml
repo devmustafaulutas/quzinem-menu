@@ -73,7 +73,7 @@ jobs:
             echo "wp_changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "wp_changed=false" >> "$GITHUB_OUTPUT"
-            [ -z "$HAS_FTP" ] && echo "::notice::FTP bilgileri girilmediği için restoran sitesine yayın atlandı."
+            if [ -z "$HAS_FTP" ]; then echo "::notice::FTP bilgileri girilmediği için restoran sitesine yayın atlandı."; fi
           fi
 
   build:

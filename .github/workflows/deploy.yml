@@ -51,6 +51,7 @@ jobs:
     outputs:
       changed: ${{ steps.fp.outputs.changed }}
       fingerprint: ${{ steps.fp.outputs.fingerprint }}
+      content: ${{ steps.fp.outputs.content }}
     steps:
       - name: Değişiklik var mı?
         id: fp
@@ -67,6 +68,7 @@ jobs:
           pkg=$(curl -fsS "${PAGE_URL}wp/manifest.json?nc=$RANDOM" 2>/dev/null | jq -r .version 2>/dev/null || true)
           echo "kod=$code içerik=$content parmak izi=$fingerprint pages=$live paket=$pkg"
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+          echo "content=$content" >> "$GITHUB_OUTPUT"
           if [ "$fingerprint" != "$live" ] || [ "$fingerprint" != "$pkg" ] || [ "${{ inputs.force }}" = "true" ] || [ "${{ github.event_name }}" = "repository_dispatch" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
@@ -108,6 +110,8 @@ jobs:
           npm run build
           echo -n "${{ needs.check.outputs.fingerprint }}" > dist/client/version.txt
       - name: Restoran sitesi paketini hazırla
+        env:
+          CONTENT: ${{ needs.check.outputs.content }}
         run: |
           out=web/dist/client/wp
           mkdir -p "$out"
@@ -115,8 +119,10 @@ jobs:
           size=$(stat -c %s "$out/dijital_menu.zip")
           sha=$(sha256sum "$out/dijital_menu.zip" | cut -d' ' -f1)
           files=$(unzip -Z1 "$out/dijital_menu.zip" | grep -vc '/$')
+          # content: paketin en az hangi Sanity değişikliğine kadar derlendiği (panel "güncellendi" demek için bakar).
           jq -n --arg v "${{ needs.check.outputs.fingerprint }}" --arg s "$sha" --argjson z "$size" --argjson f "$files" \
-            --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{version:$v, sha256:$s, size:$z, files:$f, built_at:$t}' > "$out/manifest.json"
+            --argjson c "$CONTENT" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{version:$v, sha256:$s, size:$z, files:$f, content:$c, built_at:$t}' > "$out/manifest.json"
           cat "$out/manifest.json"
       - uses: actions/upload-pages-artifact@v3
         with:

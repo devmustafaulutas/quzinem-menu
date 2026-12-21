@@ -3,6 +3,8 @@
 #  2. Restoranın kendi sitesi: quzinemrestaurant.com.tr/dijital_menu/
 #     Bu site için derlenen menü Pages'te wp/dijital_menu.zip olarak durur (wp/manifest.json: sürüm ve SHA-256).
 #     Sitedeki "Quzine'm QR Menü Senkronu" WordPress eklentisi paketi oradan alır. FTP ya da şifre gerekmez.
+#     GitHub'ın sunucuları restoran sitesine bağlanamıyor (hosting engelliyor) ve sitede WordPress zamanlayıcısı kapalı;
+#     bu yüzden eklentiyi restoran menüsünün kendisi tetikler: sayfa açılınca MENU_SYNC_URL'ye kısa bir istek gider.
 # Menüde (Sanity) ya da kodda değişiklik olduysa yayınlar; yoksa hiçbir şey yapmaz.
 name: Menüyü yayınla
 
@@ -37,7 +39,7 @@ env:
   WP_SITE_URL: https://www.quzinemrestaurant.com.tr
   WP_BASE_PATH: /dijital_menu
   WP_PAGE_URL: https://www.quzinemrestaurant.com.tr/dijital_menu/
-  WP_SYNC_URL: https://www.quzinemrestaurant.com.tr/wp-json/quzinem-menu/v1/sync
+  WP_SYNC_PATH: /wp-json/quzinem-menu/v1/sync
 
 jobs:
   check:
@@ -59,18 +61,12 @@ jobs:
           fingerprint=$(printf '%s %s' "$code" "$content" | sha256sum | cut -c1-16)
           live=$(curl -fsS "${PAGE_URL}version.txt" 2>/dev/null || true)
           pkg=$(curl -fsS "${PAGE_URL}wp/manifest.json?nc=$RANDOM" 2>/dev/null | jq -r .version 2>/dev/null || true)
-          wp_live=$(curl -fsS "${WP_PAGE_URL}version.txt?nc=$RANDOM" 2>/dev/null || true)
-          echo "kod=$code içerik=$content parmak izi=$fingerprint pages=$live paket=$pkg site=$wp_live"
+          echo "kod=$code içerik=$content parmak izi=$fingerprint pages=$live paket=$pkg"
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
           if [ "$fingerprint" != "$live" ] || [ "$fingerprint" != "$pkg" ] || [ "${{ inputs.force }}" = "true" ] || [ "${{ github.event_name }}" = "repository_dispatch" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            # Pages güncel ama restoran sitesi geride kaldıysa eklentiye haber ver (eklenti ayrıca 10 dakikada bir kendisi de bakar).
-            if [ "$wp_live" != "$fingerprint" ]; then
-              code=$(curl -sS -o /tmp/sync.json -w '%{http_code}' -X POST --max-time 240 "$WP_SYNC_URL" || true)
-              echo "::warning::Restoran sitesi geride ($wp_live). Eklentiye haber verildi: HTTP $code $(cat /tmp/sync.json 2>/dev/null)"
-            fi
           fi
 
   build:
@@ -97,6 +93,7 @@ jobs:
         env:
           SITE_URL: ${{ env.WP_SITE_URL }}
           BASE_PATH: ${{ env.WP_BASE_PATH }}
+          MENU_SYNC_URL: ${{ env.WP_SYNC_PATH }}
         run: |
           npm run build
           echo -n "${{ needs.check.outputs.fingerprint }}" > dist/client/version.txt
@@ -131,27 +128,3 @@ jobs:
       - id: deployment
         uses: actions/deploy-pages@v4
 
-  site:
-    needs: [check, deploy]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Restoran sitesine haber ver ve kontrol et
-        env:
-          WANT: ${{ needs.check.outputs.fingerprint }}
-        run: |
-          # Pages'in yeni paketi sunmasını bekle.
-          for i in $(seq 1 30); do
-            got=$(curl -fsS "${PAGE_URL}wp/manifest.json?nc=$RANDOM" | jq -r .version || true)
-            [ "$got" = "$WANT" ] && break
-            sleep 10
-          done
-          echo "pages paketi=$got"
-          for i in $(seq 1 6); do
-            code=$(curl -sS -o /tmp/sync.json -w '%{http_code}' -X POST --max-time 240 "$WP_SYNC_URL" || true)
-            echo "eklenti: HTTP $code $(cat /tmp/sync.json 2>/dev/null)"
-            live=$(curl -fsS "${WP_PAGE_URL}version.txt?nc=$RANDOM" || true)
-            if [ "$live" = "$WANT" ]; then echo "restoran sitesi güncel: $live"; exit 0; fi
-            sleep 35
-          done
-          echo "::error::Restoran sitesi güncellenmedi (yayındaki=$live beklenen=$WANT). WordPress > Ayarlar > QR Menü sayfasındaki son hataya bakın."
-          exit 1

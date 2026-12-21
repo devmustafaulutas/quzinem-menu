@@ -6,11 +6,15 @@
 #     GitHub'ın sunucuları restoran sitesine bağlanamıyor (hosting engelliyor) ve sitede WordPress zamanlayıcısı kapalı;
 #     bu yüzden eklentiyi restoran menüsünün kendisi tetikler: sayfa açılınca MENU_SYNC_URL'ye kısa bir istek gider.
 # Menüde (Sanity) ya da kodda değişiklik olduysa yayınlar; yoksa hiçbir şey yapmaz.
+# Tetikleyiciler: panelde kayıt -> Sanity webhook'u ("GitHub Pages ve restoran sitesi") -> repository_dispatch (menu-updated).
+# Zamanlama yedektir; GitHub onu yük altında saatlerce geciktirebiliyor.
+# Haftalık keepalive: GitHub, 60 gün commit gelmeyen herkese açık depoda zamanlamayı kapatır; iş akışını açık tutar.
 name: Menüyü yayınla
 
 on:
   schedule:
     - cron: '*/10 * * * *'
+    - cron: '17 6 * * 1'
   workflow_dispatch:
     inputs:
       force:
@@ -128,3 +132,13 @@ jobs:
       - id: deployment
         uses: actions/deploy-pages@v4
 
+  keepalive:
+    if: github.event_name == 'schedule' && github.event.schedule == '17 6 * * 1'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: İş akışını açık tut
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/deploy.yml/enable" && echo "iş akışı açık"

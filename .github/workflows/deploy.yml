@@ -1,9 +1,9 @@
-# Quzine'm QR menüsünü gizli kaynak deposundan derleyip iki yere yayınlar:
+# Quzine'm QR menüsünü gizli kaynak deposundan derleyip yayınlar:
 #  1. GitHub Pages (PAGE_URL)
-#  2. Restoranın kendi sitesi: quzinemrestaurant.com.tr/dijital_menu/ (FTP ile)
+#  2. Restoranın kendi sitesi: quzinemrestaurant.com.tr/dijital_menu/
+#     Bu site için derlenen menü Pages'te wp/dijital_menu.zip olarak durur (wp/manifest.json: sürüm ve SHA-256).
+#     Sitedeki "Quzine'm QR Menü Senkronu" WordPress eklentisi paketi oradan alır. FTP ya da şifre gerekmez.
 # Menüde (Sanity) ya da kodda değişiklik olduysa yayınlar; yoksa hiçbir şey yapmaz.
-# FTP için depo ayarlarında şu gizli değerler gerekir: FTP_SERVER, FTP_USERNAME, FTP_PASSWORD.
-# FTP hesabının ana klasörü dijital_menu değilse FTP_DIR değişkeniyle klasör verilir (ör. ./public_html/dijital_menu/).
 name: Menüyü yayınla
 
 on:
@@ -37,20 +37,19 @@ env:
   WP_SITE_URL: https://www.quzinemrestaurant.com.tr
   WP_BASE_PATH: /dijital_menu
   WP_PAGE_URL: https://www.quzinemrestaurant.com.tr/dijital_menu/
+  WP_SYNC_URL: https://www.quzinemrestaurant.com.tr/wp-json/quzinem-menu/v1/sync
 
 jobs:
   check:
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.fp.outputs.changed }}
-      wp_changed: ${{ steps.fp.outputs.wp_changed }}
       fingerprint: ${{ steps.fp.outputs.fingerprint }}
     steps:
       - name: Değişiklik var mı?
         id: fp
         env:
           SOURCE_DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
-          HAS_FTP: ${{ secrets.FTP_PASSWORD }}
         run: |
           mkdir -p ~/.ssh && echo "$SOURCE_DEPLOY_KEY" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
@@ -59,21 +58,19 @@ jobs:
           content=$(curl -fsS -G "https://$SANITY_PROJECT_ID.api.sanity.io/v2025-01-01/data/query/$SANITY_DATASET" --data-urlencode "query=$q" | jq -c .result)
           fingerprint=$(printf '%s %s' "$code" "$content" | sha256sum | cut -c1-16)
           live=$(curl -fsS "${PAGE_URL}version.txt" 2>/dev/null || true)
-          wp_live=$(curl -fsS "${WP_PAGE_URL}version.txt?nc=$fingerprint" 2>/dev/null || true)
-          echo "kod=$code içerik=$content parmak izi=$fingerprint pages=$live site=$wp_live"
+          pkg=$(curl -fsS "${PAGE_URL}wp/manifest.json?nc=$RANDOM" 2>/dev/null | jq -r .version 2>/dev/null || true)
+          wp_live=$(curl -fsS "${WP_PAGE_URL}version.txt?nc=$RANDOM" 2>/dev/null || true)
+          echo "kod=$code içerik=$content parmak izi=$fingerprint pages=$live paket=$pkg site=$wp_live"
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
-          force=false
-          if [ "${{ inputs.force }}" = "true" ] || [ "${{ github.event_name }}" = "repository_dispatch" ]; then force=true; fi
-          if [ "$fingerprint" != "$live" ] || [ "$force" = "true" ]; then
+          if [ "$fingerprint" != "$live" ] || [ "$fingerprint" != "$pkg" ] || [ "${{ inputs.force }}" = "true" ] || [ "${{ github.event_name }}" = "repository_dispatch" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
-          if [ -n "$HAS_FTP" ] && { [ "$fingerprint" != "$wp_live" ] || [ "$force" = "true" ]; }; then
-            echo "wp_changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "wp_changed=false" >> "$GITHUB_OUTPUT"
-            if [ -z "$HAS_FTP" ]; then echo "::notice::FTP bilgileri girilmediği için restoran sitesine yayın atlandı."; fi
+            # Pages güncel ama restoran sitesi geride kaldıysa eklentiye haber ver (eklenti ayrıca 10 dakikada bir kendisi de bakar).
+            if [ "$wp_live" != "$fingerprint" ]; then
+              code=$(curl -sS -o /tmp/sync.json -w '%{http_code}' -X POST --max-time 240 "$WP_SYNC_URL" || true)
+              echo "::warning::Restoran sitesi geride ($wp_live). Eklentiye haber verildi: HTTP $code $(cat /tmp/sync.json 2>/dev/null)"
+            fi
           fi
 
   build:
@@ -92,12 +89,34 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Derle
+      - name: Bağımlılıklar
         working-directory: web
+        run: npm ci
+      - name: Restoran sitesi için derle (/dijital_menu/)
+        working-directory: web
+        env:
+          SITE_URL: ${{ env.WP_SITE_URL }}
+          BASE_PATH: ${{ env.WP_BASE_PATH }}
         run: |
-          npm ci
           npm run build
           echo -n "${{ needs.check.outputs.fingerprint }}" > dist/client/version.txt
+          rm -rf "$RUNNER_TEMP/wp" && mv dist/client "$RUNNER_TEMP/wp"
+      - name: GitHub Pages için derle
+        working-directory: web
+        run: |
+          npm run build
+          echo -n "${{ needs.check.outputs.fingerprint }}" > dist/client/version.txt
+      - name: Restoran sitesi paketini hazırla
+        run: |
+          out=web/dist/client/wp
+          mkdir -p "$out"
+          (cd "$RUNNER_TEMP/wp" && find . -name '.*' -type f -delete && zip -qrX "$GITHUB_WORKSPACE/$out/dijital_menu.zip" .)
+          size=$(stat -c %s "$out/dijital_menu.zip")
+          sha=$(sha256sum "$out/dijital_menu.zip" | cut -d' ' -f1)
+          files=$(unzip -Z1 "$out/dijital_menu.zip" | grep -vc '/$')
+          jq -n --arg v "${{ needs.check.outputs.fingerprint }}" --arg s "$sha" --argjson z "$size" --argjson f "$files" \
+            --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{version:$v, sha256:$s, size:$z, files:$f, built_at:$t}' > "$out/manifest.json"
+          cat "$out/manifest.json"
       - uses: actions/upload-pages-artifact@v3
         with:
           path: web/dist/client
@@ -113,51 +132,26 @@ jobs:
         uses: actions/deploy-pages@v4
 
   site:
-    needs: check
-    if: needs.check.outputs.wp_changed == 'true'
+    needs: [check, deploy]
     runs-on: ubuntu-latest
-    concurrency:
-      group: wp-ftp
-      cancel-in-progress: false
     steps:
-      - name: Kaynağı al
-        uses: actions/checkout@v4
-        with:
-          repository: devmustafaulutas/quzinem-qr-menu
-          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - name: Derle
-        working-directory: web
+      - name: Restoran sitesine haber ver ve kontrol et
         env:
-          SITE_URL: ${{ env.WP_SITE_URL }}
-          BASE_PATH: ${{ env.WP_BASE_PATH }}
+          WANT: ${{ needs.check.outputs.fingerprint }}
         run: |
-          npm ci
-          npm run build
-          cd dist/client
-          printf '%s\n' '# Quzine'"'"'m QR menü: statik dosyalar. WordPress ve önbellek kuralları bu klasöre karışmasın.' \
-            'DirectoryIndex index.html' \
-            '<IfModule mod_rewrite.c>' 'RewriteEngine Off' '</IfModule>' \
-            '<IfModule mod_headers.c>' '<FilesMatch "\.(html|txt)$">' 'Header set Cache-Control "public, max-age=0, must-revalidate"' '</FilesMatch>' '</IfModule>' > .htaccess
-          printf '%s\n' '<IfModule mod_headers.c>' 'Header set Cache-Control "public, max-age=31536000, immutable"' '</IfModule>' > _astro/.htaccess
-          echo -n "${{ needs.check.outputs.fingerprint }}" > version.txt
-      - name: Restoran sitesine yükle (FTP)
-        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
-        with:
-          server: ${{ secrets.FTP_SERVER }}
-          username: ${{ secrets.FTP_USERNAME }}
-          password: ${{ secrets.FTP_PASSWORD }}
-          protocol: ${{ vars.FTP_PROTOCOL || 'ftps' }}
-          local-dir: web/dist/client/
-          server-dir: ${{ vars.FTP_DIR || './' }}
-      - name: Kontrol et
-        run: |
-          sleep 5
-          got=$(curl -fsS "${WP_PAGE_URL}version.txt?nc=$RANDOM")
-          echo "yayındaki=$got beklenen=${{ needs.check.outputs.fingerprint }}"
-          [ "$got" = "${{ needs.check.outputs.fingerprint }}" ]
+          # Pages'in yeni paketi sunmasını bekle.
+          for i in $(seq 1 30); do
+            got=$(curl -fsS "${PAGE_URL}wp/manifest.json?nc=$RANDOM" | jq -r .version || true)
+            [ "$got" = "$WANT" ] && break
+            sleep 10
+          done
+          echo "pages paketi=$got"
+          for i in $(seq 1 6); do
+            code=$(curl -sS -o /tmp/sync.json -w '%{http_code}' -X POST --max-time 240 "$WP_SYNC_URL" || true)
+            echo "eklenti: HTTP $code $(cat /tmp/sync.json 2>/dev/null)"
+            live=$(curl -fsS "${WP_PAGE_URL}version.txt?nc=$RANDOM" || true)
+            if [ "$live" = "$WANT" ]; then echo "restoran sitesi güncel: $live"; exit 0; fi
+            sleep 35
+          done
+          echo "::error::Restoran sitesi güncellenmedi (yayındaki=$live beklenen=$WANT). WordPress > Ayarlar > QR Menü sayfasındaki son hataya bakın."
+          exit 1
